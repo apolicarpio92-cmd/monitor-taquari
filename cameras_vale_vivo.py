@@ -66,6 +66,10 @@ _lock = threading.Lock()
 _cache = []
 _atualizado = 0.0
 _channel_id = None
+_uploads_id = None
+SEARCH_TTL = 3600
+_last_search = None
+_search_ids = []
 
 # Match titles conservatively; never use an unrelated camera as fallback.
 ALIASES = {
@@ -103,27 +107,84 @@ def _api(endpoint, key, **params):
 
 
 def _listar(key):
-    global _channel_id
+    global _channel_id, _uploads_id, _last_search, _search_ids
     if not _channel_id:
-        data = _api("channels", key, part="id", forHandle=HANDLE)
+        data = _api("channels", key, part="id,contentDetails", forHandle=HANDLE)
         items = data.get("items", [])
         if len(items) != 1:
             raise RuntimeError("Canal oficial nao localizado")
         _channel_id = items[0]["id"]
-    data = _api("search", key, part="snippet", channelId=_channel_id,
-                type="video", eventType="live", videoEmbeddable="true",
-                maxResults=50)
-    ids = [x.get("id", {}).get("videoId", "") for x in data.get("items", [])]
-    ids = list(dict.fromkeys(v for v in ids if re.fullmatch(r"[A-Za-z0-9_-]{11}", v)))
-    if not ids:
-        return []
-    data = _api("videos", key, part="snippet,status,liveStreamingDetails",
-                id=",".join(ids))
-    return [v for v in data.get("items", [])
-            if v.get("snippet", {}).get("channelId") == _channel_id
-            and v.get("snippet", {}).get("liveBroadcastContent") == "live"
-            and v.get("status", {}).get("embeddable") is True
-            and not v.get("liveStreamingDetails", {}).get("actualEndTime")]
+        _uploads_id = items[0].get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
+
+    # Revalidate previously discovered streams even if search omits them.
+    ids = {x["video_id"] for x in _cache if x.get("video_id")}
+    ids.update(_search_ids)
+    if _last_search is None or time.monotonic() - _last_search >= SEARCH_TTL:
+        _last_search = time.monotonic()
+        try:
+            novos = set()
+            token = None
+            for _ in range(2):
+                params = dict(part="snippet", channelId=_channel_id,
+                              type="video", eventType="live", maxResults=50)
+                if token:
+                    params["pageToken"] = token
+                data = _api("search", key, **params)
+                novos.update(x.get("id", {}).get("videoId", "") for x in data.get("items", []))
+                token = data.get("nextPageToken")
+                print("[CAMERAS] Pesquisa:", len(data.get("items", [])),
+                      "proxima pagina:", bool(token), flush=True)
+                if not token:
+                    break
+            _search_ids = list(novos)
+            ids.update(novos)
+        except RuntimeError as exc:
+            print("[CAMERAS] Pesquisa:", str(exc), flush=True)
+
+    # Low-quota complementary discovery, including older live broadcasts.
+    if _uploads_id:
+        token = None
+        for _ in range(4):
+            params = dict(part="snippet,contentDetails", playlistId=_uploads_id,
+                          maxResults=50)
+            if token:
+                params["pageToken"] = token
+            try:
+                data = _api("playlistItems", key, **params)
+            except RuntimeError as exc:
+                print("[CAMERAS] Uploads:", str(exc), flush=True)
+                break
+            for entry in data.get("items", []):
+                title = entry.get("snippet", {}).get("title", "")
+                if _identificar(title):
+                    ids.add(entry.get("contentDetails", {}).get("videoId", ""))
+            token = data.get("nextPageToken")
+            if not token:
+                break
+
+    ids = sorted(v for v in ids if re.fullmatch(r"[A-Za-z0-9_-]{11}", v))
+    print("[CAMERAS] IDs candidatos:", len(ids), flush=True)
+    validos = []
+    for i in range(0, len(ids), 50):
+        data = _api("videos", key, part="snippet,status,liveStreamingDetails",
+                    id=",".join(ids[i:i+50]))
+        for v in data.get("items", []):
+            snippet = v.get("snippet", {})
+            status = v.get("status", {})
+            live = v.get("liveStreamingDetails", {})
+            cid = _identificar(snippet.get("title", ""))
+            if not cid or snippet.get("channelId") != _channel_id:
+                continue
+            if (snippet.get("liveBroadcastContent") != "live"
+                    or live.get("actualEndTime")
+                    or status.get("embeddable") is not True):
+                print("[CAMERAS] Descartada:", cid, snippet.get("title", ""),
+                      "live:", snippet.get("liveBroadcastContent"),
+                      "embed:", status.get("embeddable"),
+                      "encerrada:", bool(live.get("actualEndTime")), flush=True)
+                continue
+            validos.append(v)
+    return validos
 
 
 def _identificar(title):
