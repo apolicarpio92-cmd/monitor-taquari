@@ -60,6 +60,8 @@ CAMERAS = [
 
 
 HANDLE = "@ProjetoValeVivo"
+_handle = HANDLE
+_estados = {}
 CHANNEL_URL = "https://www.youtube.com/" + HANDLE + "/streams"
 PAGINAS_OFICIAIS = {
     "3": "https://valevivo.app/camera-ao-vivo/camera-teste-lajeado-encantado/",
@@ -73,7 +75,7 @@ _cache = []
 _atualizado = 0.0
 _channel_id = None
 _uploads_id = None
-SEARCH_TTL = 3600
+SEARCH_TTL = 7200
 _last_search = None
 _search_ids = []
 
@@ -112,10 +114,10 @@ def _api(endpoint, key, **params):
     return data
 
 
-def _listar(key):
+def _listar_canal(key):
     global _channel_id, _uploads_id, _last_search, _search_ids
     if not _channel_id:
-        data = _api("channels", key, part="id,contentDetails", forHandle=HANDLE)
+        data = _api("channels", key, part="id,contentDetails", forHandle=_handle)
         items = data.get("items", [])
         if len(items) != 1:
             raise RuntimeError("Canal oficial nao localizado")
@@ -191,6 +193,44 @@ def _listar(key):
                 continue
             validos.append(v)
     return validos
+
+
+def _listar(key):
+    global _channel_id, _uploads_id, _last_search, _search_ids, _handle
+    validos = {}
+    erros = []
+    sucesso = False
+    for handle in (HANDLE, "@AHoraOficial"):
+        _handle = handle
+        _channel_id, _uploads_id, _last_search, _search_ids = _estados.get(
+            handle, (None, None, None, []))
+        try:
+            videos = _listar_canal(key)
+            sucesso = True
+            print("[CAMERAS] Canal:", handle, "validas:", len(videos), flush=True)
+            for video in videos:
+                validos[video["id"]] = video
+        except RuntimeError as exc:
+            erros.append(str(exc))
+            print("[CAMERAS] Canal:", handle, str(exc), flush=True)
+        finally:
+            _estados[handle] = (_channel_id, _uploads_id, _last_search, _search_ids)
+    if not sucesso:
+        raise RuntimeError("; ".join(erros))
+    # Prefer the previously confirmed stream if both channels carry the same camera.
+    anteriores = {x["id"]: x.get("video_id") for x in _cache}
+    grupos = {}
+    for v in validos.values():
+        cid = _identificar(v["snippet"]["title"])
+        grupos.setdefault(cid, []).append(v)
+    resultado = []
+    for cid, grupo in grupos.items():
+        anterior = next((v for v in grupo if v["id"] == anteriores.get(cid)), None)
+        if anterior:
+            resultado.append(anterior)
+        else:
+            resultado.extend(grupo)
+    return resultado
 
 
 def _identificar(title):
