@@ -1,11 +1,10 @@
+import os
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urljoin, urlsplit, parse_qs
+import unicodedata
 
 import requests
-from bs4 import BeautifulSoup
 
 CAMERAS = [
     {
@@ -59,108 +58,132 @@ CAMERAS = [
 ]
 
 
-CENTRAL_URL = "https://valevivo.app/cameras-ao-vivo/"
-BASE_URL = "https://valevivo.app/camera-ao-vivo/"
-PAGINAS = {
-    "18": "18-inicio-do-rio-taquari-no-encontro-do-carreiro-e-antas/",
-    "3": "camera-teste-lajeado-encantado/",
-    "13": "13-vista-de-arroio-do-meio-lajeado-estrela-e-teutonia/",
-    "17": "17-colinas-vista-a-ers-129-e-ao-rio-taquari/",
-    "5": "vista-da-casa-do-morro-para-o-rio-taquari-e-estrela-camera-em-cruzeiro-do-sul/",
-    "15": "15-barragem-eclusa-de-bom-retiro-do-sul/",
-}
-TTL = 300
+
+HANDLE = "@ProjetoValeVivo"
+CHANNEL_URL = "https://www.youtube.com/" + HANDLE + "/streams"
+TTL = 1800
 _lock = threading.Lock()
 _cache = []
 _atualizado = 0.0
+_channel_id = None
+
+# Match titles conservatively; never use an unrelated camera as fallback.
+ALIASES = {
+    "18": ("santa tereza", "santa teresa", "carreiro e antas", "antas e carreiro", "inicio do rio taquari"),
+    "3": ("ponte encantado", "ponte de encantado", "encantado mucum", "mucum encantado", "ponte da ers 129"),
+    "13": ("roca sales",),
+    "17": ("colinas",),
+    "5": ("cruzeiro do sul", "casa do morro", "cruzeiro estrela"),
+    "15": ("bom retiro do sul", "barragem e eclusa", "barragem eclusa"),
+}
 
 
-def _html(url):
-    response = requests.get(url, timeout=(3, 6), headers={
-        "User-Agent": "MonitorTaquari/3.0 (public camera directory)"
-    })
-    response.raise_for_status()
-    return BeautifulSoup(response.text, "html.parser")
+def _normalizar(texto):
+    texto = unicodedata.normalize("NFKD", texto.lower())
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", texto).strip()
 
 
-def _video_id(url):
-    parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
-    if host in ("youtube.com", "www.youtube.com", "m.youtube.com",
-                "youtube-nocookie.com", "www.youtube-nocookie.com"):
-        if parts.path.startswith(("/embed/", "/live/")):
-            value = parts.path.split("/")[2]
-        else:
-            value = parse_qs(parts.query).get("v", [""])[0]
-    elif host == "youtu.be":
-        value = parts.path.strip("/")
-    else:
+def _api(endpoint, key, **params):
+    try:
+        response = requests.get(
+            "https://www.googleapis.com/youtube/v3/" + endpoint,
+            params=dict(params, key=key), timeout=(4, 12),
+        )
+        data = response.json()
+    except (requests.RequestException, ValueError):
+        # Never log exception URLs: they may contain the API key.
+        raise RuntimeError("Falha de conexao ou resposta invalida") from None
+    if not response.ok:
+        reasons = data.get("error", {}).get("errors", [])
+        reason = reasons[0].get("reason", "") if reasons else ""
+        reason = re.sub(r"[^a-zA-Z0-9_-]", "", reason)[:80]
+        raise RuntimeError(f"HTTP {response.status_code} {reason}")
+    return data
+
+
+def _listar(key):
+    global _channel_id
+    if not _channel_id:
+        data = _api("channels", key, part="id", forHandle=HANDLE)
+        items = data.get("items", [])
+        if len(items) != 1:
+            raise RuntimeError("Canal oficial nao localizado")
+        _channel_id = items[0]["id"]
+    data = _api("search", key, part="snippet", channelId=_channel_id,
+                type="video", eventType="live", videoEmbeddable="true",
+                maxResults=50)
+    ids = [x.get("id", {}).get("videoId", "") for x in data.get("items", [])]
+    ids = list(dict.fromkeys(v for v in ids if re.fullmatch(r"[A-Za-z0-9_-]{11}", v)))
+    if not ids:
+        return []
+    data = _api("videos", key, part="snippet,status,liveStreamingDetails",
+                id=",".join(ids))
+    return [v for v in data.get("items", [])
+            if v.get("snippet", {}).get("channelId") == _channel_id
+            and v.get("snippet", {}).get("liveBroadcastContent") == "live"
+            and v.get("status", {}).get("embeddable") is True
+            and not v.get("liveStreamingDetails", {}).get("actualEndTime")]
+
+
+def _identificar(title):
+    normal = _normalizar(title)
+    if "belvedere" in normal:
         return None
-    return value if re.fullmatch(r"[A-Za-z0-9_-]{11}", value) else None
-
-
-def _catalogo():
-    paginas = {}
-    try:
-        soup = _html(CENTRAL_URL)
-        for link in soup.select("a[href]"):
-            url = urljoin(CENTRAL_URL, link["href"])
-            parts = urlsplit(url)
-            if parts.hostname != "valevivo.app" or not parts.path.startswith("/camera-ao-vivo/"):
-                continue
-            texto = link.get_text(" ", strip=True)
-            match = re.search(r"#\s*(\d+)\b", texto)
-            if match:
-                paginas[match.group(1)] = (url, "desconectada" in texto.lower())
-    except Exception as exc:
-        print("[CAMERAS] Central Vale Vivo:", exc, flush=True)
-    return paginas
-
-
-def _consultar(camera, catalogo, anterior):
-    item = dict(camera)
-    url, offline = catalogo.get(camera["id"], (urljoin(BASE_URL, PAGINAS[camera["id"]]), False))
-    item.update(pagina=url, fonte="Vale Vivo 24h", video_id=None,
-                status="indisponivel", observacao="Transmissão não confirmada.")
-    if offline:
-        item.update(status="desconectada", observacao="Desconectada na central oficial.")
-        return item
-    try:
-        soup = _html(url)
-        for frame in soup.select("iframe"):
-            for attr in ("src", "data-src", "data-lazy-src"):
-                video = _video_id(urljoin(url, frame.get(attr) or ""))
-                if video:
-                    item.update(video_id=video, status="disponivel",
-                                observacao="Player encontrado na página oficial.")
-                    return item
-        item["observacao"] = "Nenhum player identificado na página oficial."
-    except Exception as exc:
-        item["video_id"] = anterior.get("video_id")
-        print("[CAMERAS]", camera["nome"], str(exc), flush=True)
-    return item
+    match = re.match(r"^\s*(?:c[âa]mera\s*)?#\s*(\d+)\b", title, re.I)
+    if match:
+        return match.group(1) if match.group(1) in ALIASES else None
+    matches = [cid for cid, terms in ALIASES.items()
+               if any(" " + term + " " in " " + normal + " " for term in terms)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def coletar_cameras_vale_vivo(forcar=False):
     global _cache, _atualizado
     with _lock:
         if _cache and not forcar and time.monotonic() - _atualizado < TTL:
-            return [dict(item) for item in _cache]
-        catalogo = _catalogo()
-        anteriores = {item["id"]: item for item in _cache}
-        with ThreadPoolExecutor(max_workers=6) as executor:
-            _cache = list(executor.map(
-                lambda camera: _consultar(camera, catalogo, anteriores.get(camera["id"], {})),
-                CAMERAS,
-            ))
+            return [dict(x) for x in _cache]
+        anteriores = {x["id"]: x for x in _cache}
+        encontrados = {}
+        erro = False
+        try:
+            key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+            if not key:
+                raise RuntimeError("YOUTUBE_API_KEY nao configurada")
+            for video in _listar(key):
+                title = video["snippet"]["title"]
+                cid = _identificar(title)
+                print("[CAMERAS] YouTube:", title, "=>", cid, flush=True)
+                if cid:
+                    encontrados.setdefault(cid, []).append(video)
+        except RuntimeError as exc:
+            erro = True
+            print("[CAMERAS] YouTube:", str(exc), flush=True)
+        dados = []
+        for camera in CAMERAS:
+            cid = camera["id"]
+            item = dict(camera, fonte="Vale Vivo 24h", pagina=CHANNEL_URL,
+                        video_id=None, status="indisponivel",
+                        observacao="Nenhuma transmissao ao vivo identificada.")
+            candidatos = encontrados.get(cid, [])
+            if len(candidatos) == 1:
+                vid = candidatos[0]["id"]
+                item.update(video_id=vid, status="ao_vivo",
+                            pagina="https://www.youtube.com/watch?v=" + vid,
+                            observacao="Ao vivo confirmado pela API oficial.")
+            elif erro:
+                item.update(video_id=anteriores.get(cid, {}).get("video_id"),
+                            observacao="Falha na consulta; status nao confirmado.")
+            elif len(candidatos) > 1:
+                item["observacao"] = "Identificacao ambigua; player nao selecionado."
+            dados.append(item)
+        _cache = dados
         _atualizado = time.monotonic()
-        return [dict(item) for item in _cache]
-
-
-def testar():
-    for item in coletar_cameras_vale_vivo(forcar=True):
-        print(item["nome"], item["status"], item["video_id"], item["pagina"])
+        print("[CAMERAS] Resultado:", sum(x["status"] == "ao_vivo" for x in dados),
+              "/", len(dados), flush=True)
+        return [dict(x) for x in dados]
 
 
 if __name__ == "__main__":
-    testar()
+    for camera in coletar_cameras_vale_vivo():
+        print(camera["nome"], camera["status"])
