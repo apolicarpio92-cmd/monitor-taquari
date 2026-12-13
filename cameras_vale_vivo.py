@@ -61,6 +61,12 @@ CAMERAS = [
 
 HANDLE = "@ProjetoValeVivo"
 CHANNEL_URL = "https://www.youtube.com/" + HANDLE + "/streams"
+PAGINAS_OFICIAIS = {
+    "3": "https://valevivo.app/camera-ao-vivo/camera-teste-lajeado-encantado/",
+    "5": "https://valevivo.app/camera-ao-vivo/vista-da-casa-do-morro-para-o-rio-taquari-e-estrela-camera-em-cruzeiro-do-sul/",
+    "13": "https://valevivo.app/camera-ao-vivo/13-vista-de-arroio-do-meio-lajeado-estrela-e-teutonia/",
+    "15": "https://valevivo.app/camera-ao-vivo/15-barragem-eclusa-de-bom-retiro-do-sul/"
+}
 TTL = 1800
 _lock = threading.Lock()
 _cache = []
@@ -223,7 +229,7 @@ def coletar_cameras_vale_vivo(forcar=False):
         dados = []
         for camera in CAMERAS:
             cid = camera["id"]
-            item = dict(camera, fonte="Vale Vivo 24h", pagina=CHANNEL_URL,
+            item = dict(camera, fonte="Vale Vivo 24h", pagina=PAGINAS_OFICIAIS.get(cid, CHANNEL_URL),
                         video_id=None, status="indisponivel",
                         observacao="Nenhuma transmissao ao vivo identificada.")
             candidatos = encontrados.get(cid, [])
